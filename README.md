@@ -216,3 +216,16 @@ A: 由于该模块比较特殊，是爬虫模块，如果 b 站的接口变更�
 [issues-new]: https://github.com/Misasasasasaka/bilibili-api/issues/new/choose
 [get-credential]: https://github.com/Misasasasasaka/bilibili-api/blob/main/docs/get-credential.md
 [pypi]: https://pypi.org/project/bilibili-api-python
+
+## 受控在线冒烟
+
+安装 `.[dev]` 的可编辑版本后，在仓库根目录执行以下命令。凭证文件是包含 `SESSDATA` 和 `bili_jct` 的现有 JSON，收藏夹批次还需要 `DedeUserID`。脚本只读打开凭证文件，并核对实际导入路径。
+
+```sh
+BILIBILI_SMOKE=1 BILIBILI_SMOKE_COOKIE_FILE=/path/to/existing-cookies.json \
+  python -m scripts.smoke core
+```
+
+只读批次包括 `core`、`catalog` 和 `rendering`。写入批次需要同时设置 `BILIBILI_SMOKE_WRITE=1`，可选 `write-dynamic`、`write-favorite` 或 `write-comment`。评论批次使用本次新建的动态，收藏夹批次创建私有收藏夹。脚本仅使用创建回执中的新 ID 清理，并汇报删除后回查结果。
+
+每个批次串行执行。只读批次的请求间隔为 1.5–3 秒，写入批次为 4–8 秒。遇到限流码或验证码后立即结束本批次。如果熔断发生在清理前，脚本会报告清理状态未确认。输出只包含检查名、状态码和请求数。
