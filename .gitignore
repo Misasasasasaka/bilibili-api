@@ -17,6 +17,7 @@ dist/
 *.mp4
 # Test files / Scratch files
 test*.*
+!/tests/offline/test_*.py
 scratch/
 # Tests
 !tests/*.py

@@ -1,50 +1,65 @@
 [build-system]
-requires = ["setuptools", "setuptools-scm"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "bilibili-api-python"
 authors = [{ name = "Nemo2011", email = "yimoxia@outlook.com" }]
 maintainers = [{ name = "MoyuScript" }, { name = "Nemo2011" }]
-dynamic = ["version", "readme"] # 移除了 "dependencies"
-license = { text = "GPL-3.0-or-later" }
+dynamic = ["version"]
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 description = "The fork of module bilibili-api. 哔哩哔哩的各种 API 调用便捷整合（视频、动态、直播等），另外附加一些常用的功能。"
 requires-python = ">=3.10"
 keywords = ["bilibili", "api", "spider"]
 classifiers = [
-    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Natural Language :: Chinese (Simplified)",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 scripts = { "ivitools" = "bilibili_api.tools.ivitools.__main__:main" }
 dependencies = [
     "beautifulsoup4",
     "colorama",
-    "lxml",
+    "lxml>=6.2.1,<7",
     "pyyaml",
     "brotli",
     "qrcode",
-    "APScheduler",
-    "pillow",
-    "yarl",
+    "APScheduler>=3.11.3,<4",
+    "Pillow>=12.3,<13; python_version == '3.10'",
+    "Pillow>=13,<14; python_version >= '3.11'",
+    "yarl>=1.25.1,<2",
     "pycryptodomex",
     "qrcode_terminal",
     "PyJWT",
 ]
 
+[project.optional-dependencies]
+httpx = ["httpx[http2]>=0.29,<1"]
+aiohttp = ["aiohttp>=3.14.5,<4"]
+curl_cffi = ["curl-cffi>=0.17.1,<1"]
+all = ["bilibili-api-python[httpx,aiohttp,curl_cffi]"]
+dev = [
+    "bilibili-api-python[all]",
+    "build>=1.6",
+    "pytest>=9.2,<10",
+    "pytest-asyncio>=1.5,<2",
+    "pylint",
+    "mypy",
+]
+
 [project.urls]
-Homepage = "https://github.com/Nemo2011/bilibili-api"
-Repository = "https://github.com/Nemo2011/bilibili-api"
-Documentation = "https://nemo2011.github.io/bilibili-api"
-"Bug Report" = "https://github.com/Nemo2011/bilibili-api/issues"
+Homepage = "https://github.com/Misasasasasaka/bilibili-api"
+Repository = "https://github.com/Misasasasasaka/bilibili-api"
+Documentation = "https://github.com/Misasasasasaka/bilibili-api/tree/main/docs"
+"Bug Report" = "https://github.com/Misasasasasaka/bilibili-api/issues"
 
 [tool.setuptools.dynamic]
 version = { attr = "bilibili_api.BILIBILI_API_VERSION" }
-readme = { file = ["README.md"], content-type = "text/markdown" }
 
 [tool.setuptools]
 packages = [
@@ -59,7 +74,12 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-"*" = ["data/*.*", "data/**/*.*", "py.typed", "requirements.txt"]
+"*" = ["data/*.*", "data/**/*.*", "py.typed"]
 
 [project.entry-points.pyinstaller40]
 "hook-dirs" = "bilibili_api._pyinstaller.entry_points:get_hook_dirs"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/offline"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
