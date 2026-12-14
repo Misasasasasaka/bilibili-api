@@ -14,6 +14,11 @@ from ..utils.network import (
 import aiohttp # pylint: disable=E0401
 from typing import Optional, Dict, Union, Tuple
 import asyncio
+from http.cookies import SimpleCookie
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from ..exceptions import NetworkException
 
 
 class AioHTTPClient(BiliAPIClient):
@@ -45,7 +50,7 @@ class AioHTTPClient(BiliAPIClient):
             self.__session = aiohttp.ClientSession(
                 loop=asyncio.get_event_loop(),
                 trust_env=self.__args["trust_env"],
-                connector=aiohttp.TCPConnector(verify_ssl=self.__args["verify_ssl"]),
+                connector=aiohttp.TCPConnector(ssl=self.__args["verify_ssl"]),
             )
         self.__wss: Dict[int, aiohttp.ClientWebSocketResponse] = {}
         self.__ws_cnt: int = 0
@@ -73,6 +78,25 @@ class AioHTTPClient(BiliAPIClient):
         self.__args["trust_env"] = trust_env
         self.__need_update_session = True
 
+    async def __update_session(self) -> None:
+        if self.__need_update_session:
+            previous = self.__session
+            self.__session = aiohttp.ClientSession(
+                trust_env=self.__args["trust_env"],
+                connector=aiohttp.TCPConnector(ssl=self.__args["verify_ssl"]),
+                cookie_jar=previous.cookie_jar,
+            )
+            self.__need_update_session = False
+            await previous.close()
+
+    def __request_options(self) -> dict:
+        if not self.__use_args:
+            return {}
+        return {
+            "proxy": self.__args["proxy"] or None,
+            "timeout": aiohttp.ClientTimeout(total=self.__args["timeout"] or None),
+        }
+
     async def request(
         self,
         method: str = "",
@@ -98,64 +122,43 @@ class AioHTTPClient(BiliAPIClient):
                 "allow_redirects": allow_redirects,
             },
         )
-        if self.__need_update_session:
-            await self.__session.close()
-            self.__session = aiohttp.ClientSession(
-                loop=asyncio.get_event_loop(),
-                trust_env=self.__args["trust_env"],
-                connector=aiohttp.TCPConnector(verify_ssl=self.__args["verify_ssl"]),
-            )
-            self.__need_update_session = False
+        await self.__update_session()
         if files:
+            if not isinstance(data, dict):
+                raise TypeError("Multipart requests require form fields in a dict")
             form = aiohttp.FormData()
-            if isinstance(data, str):
-                raise NotImplementedError
             for key, value in data.items():
-                form.add_field(name=key, value=value)
+                values = value if isinstance(value, (list, tuple)) else [value]
+                for field in values:
+                    form.add_field(key, field if isinstance(field, str) else str(field))
             for key, value in files.items():
+                path = Path(value.path)
                 form.add_field(
-                    name=key,
-                    value=open(value.path, "rb").read(),
-                    content_type=value.mime_type,
-                    filename=value.path.split("/")[-1],
+                    name=key, value=path.read_bytes(),
+                    content_type=value.mime_type, filename=path.name,
                 )
             data = form
-        if self.__use_args:
-            resp = await self.__session.request(
-                method=method,
-                url=url,
-                params=params,
-                data=data,
-                headers=headers,
-                cookies=cookies,
-                allow_redirects=allow_redirects,
-                proxy=self.__args["proxy"],
-                timeout=aiohttp.ClientTimeout(self.__args["timeout"]),
-            )
-        else:
-            resp = await self.__session.request(
-                method=method,
-                url=url,
-                params=params,
-                data=data,
-                headers=headers,
-                cookies=cookies,
-                allow_redirects=allow_redirects,
-            )
-        resp_code = resp.status
-        resp_headers = {}
-        for key, item in resp.headers.items():
-            resp_headers[key] = item
-        resp_cookies = {}
-        for key, item in resp.cookies.items():
-            resp_cookies[key] = item.value
-        bili_api_resp = BiliAPIResponse(
-            code=resp_code,
-            headers=resp_headers,
-            cookies=resp_cookies,
-            raw=await resp.read(),
-            url=str(resp.url),
-        )
+        scoped_cookies = SimpleCookie(cookies)
+        for cookie in scoped_cookies.values():
+            cookie["domain"] = urlsplit(url).hostname or ""
+        try:
+            async with self.__session.request(
+                method=method, url=url, params=params, data=data,
+                headers=headers, cookies=scoped_cookies, allow_redirects=allow_redirects,
+                **self.__request_options(),
+            ) as resp:
+                resp_cookies = {}
+                for response in (*resp.history, resp):
+                    resp_cookies.update({key: item.value for key, item in response.cookies.items()})
+                bili_api_resp = BiliAPIResponse(
+                    code=resp.status,
+                    headers={key.lower(): value for key, value in resp.headers.items()},
+                    cookies=resp_cookies,
+                    raw=await resp.read(),
+                    url=str(resp.url),
+                )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise NetworkException(-1, type(exc).__name__) from exc
         request_log.dispatch(
             "RESPONSE",
             "获得响应",
@@ -167,8 +170,6 @@ class AioHTTPClient(BiliAPIClient):
                 "url": bili_api_resp.url,
             },
         )
-        resp.release()
-        await resp.wait_for_close()
         return bili_api_resp
 
     async def download_create(
@@ -176,14 +177,7 @@ class AioHTTPClient(BiliAPIClient):
         url: str = "",
         headers: dict = {},
     ) -> int:
-        if self.__need_update_session:
-            await self.__session.close()
-            self.__session = aiohttp.ClientSession(
-                loop=asyncio.get_event_loop(),
-                trust_env=self.__args["trust_env"],
-                connector=aiohttp.TCPConnector(verify_ssl=self.__args["verify_ssl"]),
-            )
-            self.__need_update_session = False
+        await self.__update_session()
         self.__download_cnt += 1
         request_log.dispatch(
             "DWN_CREATE",
@@ -195,7 +189,7 @@ class AioHTTPClient(BiliAPIClient):
             },
         )
         self.__downloads[self.__download_cnt] = await self.__session.get(
-            url=url, headers=headers
+            url=url, headers=headers, **self.__request_options()
         )
         return self.__download_cnt
 
@@ -227,14 +221,7 @@ class AioHTTPClient(BiliAPIClient):
     async def ws_create(
         self, url: str = "", params: dict = {}, headers: dict = {}
     ) -> int:
-        if self.__need_update_session:
-            await self.__session.close()
-            self.__session = aiohttp.ClientSession(
-                loop=asyncio.get_event_loop(),
-                trust_env=self.__args["trust_env"],
-                connector=aiohttp.TCPConnector(verify_ssl=self.__args["verify_ssl"]),
-            )
-            self.__need_update_session = False
+        await self.__update_session()
         self.__ws_cnt += 1
         request_log.dispatch(
             "WS_CREATE",
@@ -247,7 +234,8 @@ class AioHTTPClient(BiliAPIClient):
             },
         )
         self.__wss[self.__ws_cnt] = await self.__session.ws_connect(
-            url=url, params=params, headers=headers
+            url=url, params=params, headers=headers,
+            **({"proxy": self.__args["proxy"] or None} if self.__use_args else {}),
         )
         return self.__ws_cnt
 

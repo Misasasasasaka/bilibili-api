@@ -4,7 +4,11 @@ bilibili_api.clients.curl_cffi
 CurlCFFIClient 实现
 """
 
-from select import select
+from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from ..exceptions import NetworkException
 from ..utils.network import (
     BiliAPIClient,
     BiliAPIFile,
@@ -15,7 +19,6 @@ from ..utils.network import (
 from curl_cffi import requests  # pylint: disable=E0401
 import curl_cffi  # pylint: disable=E0401
 from typing import Optional, Dict, Union, Tuple, AsyncGenerator
-import asyncio
 
 
 class CurlCFFIClient(BiliAPIClient):
@@ -48,14 +51,12 @@ class CurlCFFIClient(BiliAPIClient):
         if session:
             self.__session = session
         else:
-            loop = asyncio.get_event_loop()
             self.__session = requests.AsyncSession(
-                loop=loop,
                 timeout=timeout,
-                proxies={"all": proxy},
+                proxy=proxy or None,
                 verify=verify_ssl,
                 trust_env=trust_env,
-                impersonate=impersonate,
+                impersonate=impersonate or None,
                 http_version=(curl_cffi.CurlHttpVersion.V2_0 if http2 else None),
             )
         self.__ws: Dict[int, requests.AsyncWebSocket] = {}
@@ -69,7 +70,7 @@ class CurlCFFIClient(BiliAPIClient):
         return self.__session
 
     def set_proxy(self, proxy: str = "") -> None:
-        self.__session.proxies = {"all": proxy}
+        self.__session.proxies = {"all": proxy} if proxy else {}
 
     def set_timeout(self, timeout: float = 0.0) -> None:
         self.__session.timeout = timeout
@@ -87,7 +88,7 @@ class CurlCFFIClient(BiliAPIClient):
         Args:
             impersonate (str, optional): 伪装的浏览器. Defaults to "".
         """
-        self.__session.impersonate = impersonate
+        self.__session.impersonate = impersonate or None
 
     def set_http2(self, http2: bool = False) -> None:
         """
@@ -109,10 +110,8 @@ class CurlCFFIClient(BiliAPIClient):
         cookies: dict = {},
         allow_redirects: bool = True,
     ) -> BiliAPIResponse:
-        if headers.get("User-Agent") and self.__session.impersonate != "":
-            headers.pop("User-Agent")
-        if headers.get("user-agent") and self.__session.impersonate != "":
-            headers.pop("user-agent")
+        if self.__session.impersonate:
+            headers = {key: value for key, value in headers.items() if key.lower() != "user-agent"}
         request_log.dispatch(
             "REQUEST",
             "发起请求",
@@ -127,44 +126,53 @@ class CurlCFFIClient(BiliAPIClient):
                 "allow_redirects": allow_redirects,
             },
         )
-        if files != {}:
-            cnt = 1
-            multipart = curl_cffi.CurlMime()
-            for key, item in files.items():
-                multipart.addpart(
-                    name=key,
-                    content_type=item.mime_type,
-                    filename=f'{cnt}.{item.path.split(".")[1]}',
-                    local_path=item.path,
-                )
-                cnt += 1
-        else:
-            multipart = None
-        resp = await self.__session.request(
-            method=method,
-            url=url,
-            params=params,
-            data=data,
-            headers=headers,
-            cookies=cookies,
-            allow_redirects=allow_redirects,
-            multipart=multipart,
-        )
-        if multipart:
-            multipart.close()
-        resp_header_items = resp.headers.multi_items()
-        resp_headers = {}
-        for item in resp_header_items:
-            resp_headers[item[0]] = item[1]
+        if files and not isinstance(data, dict):
+            raise TypeError("Multipart requests require form fields in a dict")
+        scoped_cookies = requests.Cookies()
+        host = urlsplit(url).hostname or ""
+        for key, value in cookies.items():
+            scoped_cookies.set(key, value, domain=host)
+        multipart = curl_cffi.CurlMime() if files else None
+        try:
+            if multipart is not None:
+                for key, item in files.items():
+                    path = Path(item.path)
+                    multipart.addpart(
+                        name=key, content_type=item.mime_type,
+                        filename=path.name, local_path=path,
+                    )
+                for key, value in data.items():
+                    values = value if isinstance(value, (list, tuple)) else [value]
+                    for field in values:
+                        multipart.addpart(name=key, data=str(field).encode())
+            resp = await self.__session.request(
+                method=method, url=url, params=params,
+                data=data if isinstance(data, dict) and not files else None,
+                content=data if isinstance(data, (str, bytes)) else None,
+                headers=headers, cookies=scoped_cookies, allow_redirects=allow_redirects,
+                multipart=multipart,
+            )
+        except requests.RequestsError as exc:
+            raise NetworkException(-1, type(exc).__name__) from exc
+        finally:
+            if multipart is not None:
+                multipart.close()
+        resp_headers = dict(resp.headers.multi_items())
         resp_cookies = {}
-        for cookie in resp.cookies.jar:
-            resp_cookies[cookie.name] = cookie.value
+        for response in (*resp.history, resp):
+            for header in response.headers.get_list("set-cookie"):
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(header)
+                except CookieError:
+                    continue
+                resp_cookies.update({key: item.value for key, item in cookie.items()})
         bili_api_resp = BiliAPIResponse(
             code=resp.status_code,
             headers=resp_headers,
             cookies=resp_cookies,
             raw=resp.content,
-            url=resp.url,
+            url=str(resp.url),
         )
 
         request_log.dispatch(
@@ -185,10 +193,8 @@ class CurlCFFIClient(BiliAPIClient):
         url: str = "",
         headers: dict = {},
     ) -> int:
-        if headers.get("User-Agent") and self.__session.impersonate != "":
-            headers.pop("User-Agent")
-        if headers.get("user-agent") and self.__session.impersonate != "":
-            headers.pop("user-agent")
+        if self.__session.impersonate:
+            headers = {key: value for key, value in headers.items() if key.lower() != "user-agent"}
         self.__download_cnt += 1
         request_log.dispatch(
             "DWN_CREATE",
@@ -231,10 +237,8 @@ class CurlCFFIClient(BiliAPIClient):
     async def ws_create(
         self, url: str = "", params: dict = {}, headers: dict = {}
     ) -> int:
-        if headers.get("User-Agent") and self.__session.impersonate != "":
-            headers.pop("User-Agent")
-        if headers.get("user-agent") and self.__session.impersonate != "":
-            headers.pop("user-agent")
+        if self.__session.impersonate:
+            headers = {key: value for key, value in headers.items() if key.lower() != "user-agent"}
         self.__ws_cnt += 1
         request_log.dispatch(
             "WS_CREATE",
@@ -264,46 +268,26 @@ class CurlCFFIClient(BiliAPIClient):
         await ws.send_binary(data)
 
     async def ws_recv(self, cnt: int) -> Tuple[bytes, BiliWsMsgType]:
-        ws = self.__ws[cnt]
-        chunks = []
-        flags = 0
-        sock_fd = ws.curl.getinfo(curl_cffi.CurlInfo.ACTIVESOCKET)
-        if sock_fd == curl_cffi.aio.CURL_SOCKET_BAD:
-            raise curl_cffi.WebSocketError(
-                "Invalid active socket", curl_cffi.CurlECode.NO_CONNECTION_AVAILABLE
-            )
-        while True:
-            if self.__ws_is_closed[cnt]:
-                return (b"", BiliWsMsgType.CLOSED)
-            if self.__ws_need_close[cnt]:
-                return (b"", BiliWsMsgType.CLOSING)
-            try:
-                loop = self.__session.loop
-                chunk, frame = await loop.run_in_executor(None, ws.curl.ws_recv)
-                flags = frame.flags
-                request_log.dispatch(
-                    "WS_RECV",
-                    "收到 WebSocket 数据",
-                    {"id": cnt, "data": chunk, "flags": flags},
-                )
-                chunks.append(chunk)
-                if frame.bytesleft == 0 and flags & curl_cffi.CurlWsFlag.CONT == 0:
-                    break
-            except curl_cffi.CurlError as e:
-                if e.code == curl_cffi.CurlECode.AGAIN:
-                    _, _, _ = select([sock_fd], [], [], 0.5)
-                elif e.code == curl_cffi.CurlECode.GOT_NOTHING:
-                    return (b"", BiliWsMsgType.CLOSED)
-                else:
-                    raise e
-        if flags & curl_cffi.CurlWsFlag.CLOSE:
-            return (b"", BiliWsMsgType.CLOSE)
-        by = b"".join(chunks)
-        if flags & curl_cffi.CurlWsFlag.TEXT:
-            return (by, BiliWsMsgType.TEXT)
-        if flags & curl_cffi.CurlWsFlag.PING:
-            return (by, BiliWsMsgType.PING)
-        return (by, BiliWsMsgType.BINARY)
+        if self.__ws_is_closed[cnt]:
+            return b"", BiliWsMsgType.CLOSED
+        if self.__ws_need_close[cnt]:
+            return b"", BiliWsMsgType.CLOSING
+        try:
+            data, flags = await self.__ws[cnt].recv()
+        except requests.WebSocketClosed:
+            return b"", BiliWsMsgType.CLOSED
+        request_log.dispatch("WS_RECV", "收到 WebSocket 数据", {
+            "id": cnt, "data": data, "flags": flags,
+        })
+        for flag, msg_type in (
+            (curl_cffi.CurlWsFlag.CLOSE, BiliWsMsgType.CLOSE),
+            (curl_cffi.CurlWsFlag.TEXT, BiliWsMsgType.TEXT),
+            (curl_cffi.CurlWsFlag.PING, BiliWsMsgType.PING),
+            (curl_cffi.CurlWsFlag.PONG, BiliWsMsgType.PONG),
+        ):
+            if flags & flag:
+                return data, msg_type
+        return data, BiliWsMsgType.BINARY
 
     async def ws_close(self, cnt: int) -> None:
         if self.__ws_need_close[cnt] or self.__ws_is_closed[cnt]:
@@ -315,8 +299,11 @@ class CurlCFFIClient(BiliAPIClient):
             "关闭 WebSocket 请求",
             {"id": cnt},
         )
-        ws.terminate()  # It's better to terminate than close.
-        self.__ws_is_closed[cnt] = True
+        try:
+            await ws.close()
+        finally:
+            self.__ws_is_closed[cnt] = True
+            self.__ws.pop(cnt, None)
 
     async def close(self) -> None:
         await self.__session.close()

@@ -10,7 +10,9 @@ from ..utils.network import (
     BiliAPIResponse,
     request_log,
 )
-from ..exceptions import ApiException
+from ..exceptions import ApiException, NetworkException
+from contextlib import ExitStack
+from pathlib import Path
 import httpx  # pylint: disable=E0401
 from typing import AsyncGenerator, Optional, Dict, Union
 
@@ -45,11 +47,14 @@ class HTTPXClient(BiliAPIClient):
         self.__verify_ssl = verify_ssl
         self.__trust_env = trust_env
         self.__http2 = http2
+        self.__session_changed = False
+        self.__retired_sessions = []
+        self.__active_requests = 0
         if session:
             self.__session = session
         else:
             self.__session = httpx.AsyncClient(
-                timeout=self.__timeout,
+                timeout=self.__timeout or None,
                 proxy=self.__proxy if self.__proxy != "" else None,
                 verify=self.__verify_ssl,
                 trust_env=self.__trust_env,
@@ -60,35 +65,43 @@ class HTTPXClient(BiliAPIClient):
         self.__download_cnt: int = 0
 
     def get_wrapped_session(self) -> httpx.AsyncClient:
+        if self.__session_changed:
+            previous = self.__session
+            self.__session = httpx.AsyncClient(
+                timeout=self.__timeout or None,
+                proxy=self.__proxy or None,
+                verify=self.__verify_ssl,
+                trust_env=self.__trust_env,
+                http2=self.__http2,
+                cookies=previous.cookies.jar,
+                event_hooks=previous.event_hooks,
+            )
+            self.__retired_sessions.append(previous)
+            self.__session_changed = False
         return self.__session
+
+    async def __close_retired_sessions(self) -> None:
+        if self.__active_requests or self.__downloads:
+            return
+        retired, self.__retired_sessions = self.__retired_sessions, []
+        for session in retired:
+            await session.aclose()
 
     def set_proxy(self, proxy: str = "") -> None:
         self.__proxy = proxy
-        self.__session = httpx.AsyncClient(
-            timeout=self.__timeout,
-            proxy=self.__proxy if self.__proxy != "" else None,
-            verify=self.__verify_ssl,
-            trust_env=self.__trust_env,
-            http2=self.__http2,
-        )
+        self.__session_changed = True
 
     def set_timeout(self, timeout: float = 0.0) -> None:
         self.__timeout = timeout
-        self.__session.timeout = timeout
+        self.__session.timeout = timeout or None
 
     def set_verify_ssl(self, verify_ssl: bool = True) -> None:
         self.__verify_ssl = verify_ssl
-        self.__session = httpx.AsyncClient(
-            timeout=self.__timeout,
-            proxy=self.__proxy if self.__proxy != "" else None,
-            verify=self.__verify_ssl,
-            trust_env=self.__trust_env,
-            http2=self.__http2,
-        )
+        self.__session_changed = True
 
     def set_trust_env(self, trust_env: bool = True) -> None:
         self.__trust_env = trust_env
-        self.__session.trust_env = trust_env
+        self.__session_changed = True
 
     def set_http2(self, http2: bool = False) -> None:
         """
@@ -98,13 +111,7 @@ class HTTPXClient(BiliAPIClient):
             impersonate (str, optional): 是否使用 http2. Defaults to False.
         """
         self.__http2 = http2
-        self.__session = httpx.AsyncClient(
-            timeout=self.__timeout,
-            proxy=self.__proxy if self.__proxy != "" else None,
-            verify=self.__verify_ssl,
-            trust_env=self.__trust_env,
-            http2=self.__http2,
-        )
+        self.__session_changed = True
 
     async def request(
         self,
@@ -131,33 +138,46 @@ class HTTPXClient(BiliAPIClient):
                 "allow_redirects": allow_redirects,
             },
         )
-        if files != {}:
-            requests_like_files = {}
-            for key, item in files.items():
-                requests_like_files[key] = open(item.path)
-        resp: httpx.Response = await self.__session.request(
-            method=method,
-            url=url,
-            params=params,
-            data=data,
-            files=files,
-            headers=headers,
-            cookies=cookies,
-            follow_redirects=allow_redirects,
-        )
+        if files and not isinstance(data, dict):
+            raise TypeError("Multipart requests require form fields in a dict")
+        session = self.get_wrapped_session()
+        self.__active_requests += 1
+        try:
+            with ExitStack() as opened_files:
+                attachments = {
+                    key: (
+                        Path(item.path).name,
+                        opened_files.enter_context(open(item.path, "rb")),
+                        item.mime_type,
+                    )
+                    for key, item in files.items()
+                }
+                req = session.build_request(
+                    method, url, params=params, headers=headers, cookies=cookies or None,
+                    data=data if isinstance(data, dict) else None,
+                    content=data if isinstance(data, (str, bytes)) else None,
+                    files=attachments or None,
+                )
+                resp = await session.send(req, follow_redirects=allow_redirects)
+        except httpx.RequestError as exc:
+            raise NetworkException(-1, type(exc).__name__) from exc
+        finally:
+            self.__active_requests -= 1
+            await self.__close_retired_sessions()
         resp_header_items = resp.headers.multi_items()
         resp_headers = {}
         for item in resp_header_items:
             resp_headers[item[0]] = item[1]
         resp_cookies = {}
-        for cookie in resp.cookies.jar:
-            resp_cookies[cookie.name] = cookie.value
+        for response in (*resp.history, resp):
+            for cookie in response.cookies.jar:
+                resp_cookies[cookie.name] = cookie.value
         bili_api_resp = BiliAPIResponse(
             code=resp.status_code,
             headers=resp_headers,
             cookies=resp_cookies,
             raw=resp.content,
-            url=resp.url,
+            url=str(resp.url),
         )
         request_log.dispatch(
             "RESPONSE",
@@ -178,6 +198,7 @@ class HTTPXClient(BiliAPIClient):
         headers: dict = {},
     ) -> int:
         self.__download_cnt += 1
+        download_id = self.__download_cnt
         request_log.dispatch(
             "DWN_CREATE",
             "开始下载",
@@ -187,14 +208,19 @@ class HTTPXClient(BiliAPIClient):
                 "headers": headers,
             },
         )
-        req = self.__session.build_request(method="GET", url=url, headers=headers)
-        self.__downloads[self.__download_cnt] = await self.__session.send(
-            req, stream=True, follow_redirects=True
-        )
-        self.__download_iter[self.__download_cnt] = self.__downloads[
-            self.__download_cnt
-        ].aiter_bytes(4096)
-        return self.__download_cnt
+        session = self.get_wrapped_session()
+        self.__active_requests += 1
+        try:
+            req = session.build_request(method="GET", url=url, headers=headers)
+            response = await session.send(req, stream=True, follow_redirects=True)
+            self.__downloads[download_id] = response
+            self.__download_iter[download_id] = response.aiter_bytes(4096)
+        except httpx.RequestError as exc:
+            raise NetworkException(-1, type(exc).__name__) from exc
+        finally:
+            self.__active_requests -= 1
+            await self.__close_retired_sessions()
+        return download_id
 
     async def download_chunk(self, cnt: int) -> bytes:
         iter = self.__download_iter[cnt]
@@ -215,6 +241,7 @@ class HTTPXClient(BiliAPIClient):
         await resp.aclose()
         del self.__downloads[cnt]
         del self.__download_iter[cnt]
+        await self.__close_retired_sessions()
         request_log.dispatch(
             "DWN_CLOSE",
             "结束下载",
@@ -254,6 +281,9 @@ class HTTPXClient(BiliAPIClient):
         )
 
     async def close(self) -> None:
+        for download in list(self.__downloads):
+            await self.download_close(download)
+        await self.__close_retired_sessions()
         await self.__session.aclose()
 
     get_wrapped_session.__doc__ = BiliAPIClient.get_wrapped_session.__doc__

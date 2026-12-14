@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import uuid
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import reduce
@@ -137,15 +138,13 @@ class RequestLog(AsyncEvent):
             and not evt in self.get_ignore_events()
         ):
             if evt.startswith("WS_"):
-                ws_id = real_data.pop("id")
-                self.logger.info(f"WS #{ws_id} {desc}: {real_data}")
+                self.logger.info("WS #%s %s", real_data.get("id"), desc)
             elif evt.startswith("DWN_"):
-                dwn_id = real_data.pop("id")
-                self.logger.info(f"DWN #{dwn_id} {desc}: {real_data}")
-            elif evt == "ANTI_SPIDER":
-                self.logger.info(f"{real_data['msg']}")
+                self.logger.info("DWN #%s %s", real_data.get("id"), desc)
+            elif isinstance(real_data.get("code"), int):
+                self.logger.info("%s (%d)", desc, real_data["code"])
             else:
-                self.logger.info(f"{desc}: {real_data}")
+                self.logger.info("%s", desc)
 
 
 request_log = RequestLog()
@@ -240,6 +239,7 @@ session_pool: Dict[str, Dict[asyncio.AbstractEventLoop, "BiliAPIClient"]] = {}
 lazy_settings: Dict[str, Dict[asyncio.AbstractEventLoop, Dict[str, Any]]] = {}
 client_settings: Dict[str, list] = {}
 selected_client: str = ""
+request_client: ContextVar[Optional["BiliAPIClient"]] = ContextVar("request_client", default=None)
 
 class RequestSettings:
     def __init__(self):
@@ -470,6 +470,45 @@ class BiliAPIResponse:
             object: 解析后的 json
         """
         return json.loads(self.utf8_text())
+
+
+def _check_http_status(response: BiliAPIResponse) -> None:
+    if not 200 <= response.code < 300:
+        raise NetworkException(response.code, "HTTP 请求失败")
+
+
+def _raise_risk_response(payload: dict) -> None:
+    code = payload.get("code")
+    if str(code) in {"-352", "-412", "-509"}:
+        raise ResponseCodeException(int(code), "请求受到服务端限制", payload)
+    data = payload.get("data")
+    for part in (payload, data):
+        if isinstance(part, dict) and (
+            part.get("v_voucher") or part.get("geetest") or (part.get("gt") and part.get("challenge"))
+        ):
+            raise ResponseCodeException(code or -1, "请求需要验证码", payload)
+
+
+def _read_json_object(response: BiliAPIResponse) -> dict:
+    _check_http_status(response)
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ResponseCodeException(-1, "API 响应不是有效的 JSON") from exc
+    if not isinstance(payload, dict):
+        raise ResponseCodeException(-1, "API 响应不是 JSON 对象")
+    _raise_risk_response(payload)
+    return payload
+
+
+def _required_data(payload: dict, *, allow_anonymous: bool = False) -> dict:
+    code = payload.get("code")
+    if code != 0 and not (allow_anonymous and code == -101):
+        raise ResponseCodeException(code if isinstance(code, int) else -1, "API 请求失败", payload)
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ResponseCodeException(-1, "API 响应缺少 data 对象", payload)
+    return data
 
 
 class BiliWsMsgType(Enum):
@@ -1064,6 +1103,9 @@ def get_client() -> BiliAPIClient:
     Returns:
         BiliAPIClient: 请求客户端
     """
+    override = request_client.get()
+    if override is not None:
+        return override
     if selected_client == "":
         raise ArgsException(
             "尚未安装第三方请求库或未注册自定义第三方请求库。\n$ pip3 install (curl_cffi|httpx|aiohttp)"
@@ -1075,10 +1117,7 @@ def get_client() -> BiliAPIClient:
     loop = asyncio.get_event_loop()
     session = pool.get(loop)
     if session is None:
-        kwargs = {}
-        for piece in client_settings[selected_client]:
-            kwargs[piece] = request_settings.get(piece)
-        session = sessions[selected_client](**kwargs)
+        session = _new_client(selected_client)
         session_pool[selected_client][loop] = session
         lazy_settings[selected_client][loop] = {}
     else:
@@ -1091,6 +1130,12 @@ def get_client() -> BiliAPIClient:
                 raise e
         lazy_settings[selected_client][loop] = {}
     return session
+
+
+def _new_client(name: str, **overrides) -> BiliAPIClient:
+    settings = {key: request_settings.get(key) for key in client_settings[name]}
+    settings.update(overrides)
+    return sessions[name](**settings)
 
 
 def get_session() -> object:
@@ -1112,10 +1157,11 @@ def set_session(session: object) -> None:
     """
     global session_pool
     pool = session_pool.get(selected_client)
-    if not pool:
+    if pool is None:
         raise ArgsException("未找到用户指定的请求客户端。")
     loop = asyncio.get_event_loop()
     session_pool[selected_client][loop] = sessions[selected_client](session=session)
+    lazy_settings[selected_client][loop] = {}
 
 
 @atexit.register
@@ -1133,10 +1179,10 @@ def __clean() -> None:
             for _, client in pool.items():
                 await client.close()
 
-    if loop.is_closed():
-        loop.run_until_complete(__clean_task())
-    else:
+    if loop.is_running():
         loop.create_task(__clean_task())
+    elif not loop.is_closed():
+        loop.run_until_complete(__clean_task())
 
 
 ################################################## END Session Management ##################################################
@@ -1162,7 +1208,7 @@ class Credential:
         **kwargs
     ) -> None:
         """
-        各字段获取方式查看：https://nemo2011.github.io/bilibili-api/#/get-credential.md
+        各字段获取方式查看：https://github.com/Misasasasasaka/bilibili-api/blob/main/docs/get-credential.md
 
         Args:
             sessdata   (str | None, optional): 浏览器 Cookies 中的 SESSDATA 字段值. Defaults to None.
@@ -1213,12 +1259,10 @@ class Credential:
         if self.dedeuserid:
             cookies.update({"DedeUserID": self.dedeuserid})
 
+        standard = {key.lower() for key in cookies} | {"dedeuserid", "proxy"}
         for key, value in self.__dict__.items():
-            if key not in cookies and value is not None:
+            if key.lower() not in standard and value is not None:
                 cookies[key] = value
-        if cookies.get("proxy"):
-            # 从 cookies 中剔除 proxy 字段，否则在发出请求时 cookie 会带上 proxy ，如果 proxy 不为空。
-            cookies.pop("proxy")
         return cookies
 
     async def get_buvid_cookies(self) -> dict:
@@ -1410,7 +1454,8 @@ https://socialsisteryi.github.io/bilibili-API-collect/docs/login/cookie_refresh.
 
 async def _check_valid(credential: Credential) -> bool:
     api = API["info"]["valid"]
-    return (await Api(**api, credential=credential).result)["isLogin"]
+    data = await Api(**api, credential=credential).result
+    return isinstance(data, dict) and data.get("isLogin") is True
 
 
 async def _check_cookies(credential: Credential) -> bool:
@@ -1584,9 +1629,11 @@ API = get_api("credential")
 async def _get_spi_buvid() -> dict:
     api = API["info"]["spi"]
     client = get_client()
-    return (
-        await client.request(method="GET", url=api["url"], headers=HEADERS.copy())
-    ).json()["data"]
+    response = await client.request(method="GET", url=api["url"], headers=HEADERS.copy())
+    data = _required_data(_read_json_object(response))
+    if not data.get("b_3") or not data.get("b_4"):
+        raise ResponseCodeException(-1, "设备 Cookie 响应缺少所需字段")
+    return data
 
 
 """
@@ -1893,34 +1940,36 @@ async def _active_buvid(buvid3: str, buvid4: str) -> dict:
             "_uuid": uuid,
         },
     )
-    data = resp.json()
+    data = _read_json_object(resp)
     if data["code"] != 0:
-        raise ExClimbWuzhiException(data["code"], data["msg"])
+        raise ExClimbWuzhiException(data["code"], data.get("msg") or data.get("message") or "请求失败")
 
 
 async def _get_nav(credential: Optional[Credential] = None) -> dict:
     credential = credential if credential else Credential()
     api = API["info"]["valid"]
     client = get_client()
-    return (
-        await client.request(
-            method="GET",
-            url=api["url"],
-            headers=HEADERS.copy(),
-            cookies=credential.get_cookies(),
-        )
-    ).json()["data"]
+    response = await client.request(
+        method="GET", url=api["url"], headers=HEADERS.copy(), cookies=credential.get_cookies(),
+    )
+    return _required_data(_read_json_object(response), allow_anonymous=True)
 
 
 async def _get_mixin_key(credential: Optional[Credential] = None) -> str:
     data = await _get_nav(credential=credential)
-    wbi_img: Dict[str, str] = data["wbi_img"]
+    wbi_img = data.get("wbi_img")
+    if not isinstance(wbi_img, dict) or not all(
+        isinstance(wbi_img.get(key), str) and wbi_img[key] for key in ("img_url", "sub_url")
+    ):
+        raise ResponseCodeException(-1, "WBI 响应缺少签名密钥字段")
 
     def split(key):
-        return wbi_img.get(key).split("/")[-1].split(".")[0]
+        return urllib.parse.urlsplit(wbi_img[key]).path.rsplit("/", 1)[-1].split(".")[0]
 
     ae = split("img_url") + split("sub_url")
     le = reduce(lambda s, i: s + (ae[i] if i < len(ae) else ""), OE, "")
+    if len(le) < 32:
+        raise ResponseCodeException(-1, "WBI 签名密钥长度异常")
     return le[:32]
 
 
@@ -1932,8 +1981,12 @@ def _enc_wbi(params: dict, mixin_key: str) -> dict:
     # 因此此处默认提供 1550101，具体哪些一些也不清楚。
     if not params.get("web_location"):
         params["web_location"] = 1550101
-    Ae = urllib.parse.urlencode(sorted(params.items()))
-    params["w_rid"] = hashlib.md5((Ae + mixin_key).encode(encoding="utf-8")).hexdigest()
+    removed_chars = str.maketrans("", "", "!'()*")
+    for name, value in params.items():
+        if isinstance(value, str):
+            params[name] = value.translate(removed_chars)
+    query = urllib.parse.urlencode(sorted(params.items()), doseq=True)
+    params["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
     return params
 
 
@@ -1988,7 +2041,11 @@ async def _get_bili_ticket(credential: Optional[Credential] = None) -> str:
         headers=HEADERS.copy(),
         cookies=credential.get_cookies(),
     )
-    return resp.json()["data"]["ticket"]
+    data = _required_data(_read_json_object(resp))
+    ticket = data.get("ticket")
+    if not isinstance(ticket, str) or not ticket:
+        raise ResponseCodeException(-1, "票据响应缺少 ticket 字段")
+    return ticket
 
 
 ################################################## END Anti-Spider ##################################################
@@ -2040,9 +2097,9 @@ async def get_buvid() -> Tuple[str, str]:
     global __buvid3, __buvid4
     if __buvid3 == "" or __buvid4 == "":
         spi = await _get_spi_buvid()
-        __buvid3 = spi["b_3"]
-        __buvid4 = spi["b_4"]
-        await _active_buvid(__buvid3, __buvid4)
+        buvid3, buvid4 = spi["b_3"], spi["b_4"]
+        await _active_buvid(buvid3, buvid4)
+        __buvid3, __buvid4 = buvid3, buvid4
         request_log.dispatch(
             "ANTI_SPIDER",
             "反爬虫",
@@ -2156,7 +2213,7 @@ class Api:
         self.data = {k: "" for k in self.data.keys()}
         self.params = {k: "" for k in self.params.keys()}
         self.files = {k: "" for k in self.files.keys()}
-        self.headers = {k: "" for k in self.headers.keys()}
+        self.headers = self.headers.copy()
         self.credential = self.credential if self.credential else Credential()
 
     def update_data(self, **kwargs) -> "Api":
@@ -2200,100 +2257,81 @@ class Api:
         return self
 
     async def _prepare_request(self) -> dict:
-        # 处理 bool
-        new_params, new_data = {}, {}
-        for key, value in self.params.items():
-            if isinstance(value, bool):
-                new_params[key] = int(value)
-            elif value != None:
-                new_params[key] = value
-        for key, value in self.data.items():
-            if isinstance(value, bool):
-                new_params[key] = int(value)
-            elif value != None:
-                new_data[key] = value
-        self.params, self.data = new_params, new_data
-        # 如果接口需要 Credential 且未传入 sessdata 鉴权则报错
+        params = {key: int(value) if isinstance(value, bool) else value
+                  for key, value in self.params.items() if value is not None}
+        data = {key: int(value) if isinstance(value, bool) else value
+                for key, value in self.data.items() if value is not None}
         if self.verify:
             self.credential.raise_for_no_sessdata()
-        # 请求为非 GET 且 no_csrf 不为 True 时要求 bili_jct
         if self.method != "GET" and not self.no_csrf:
             self.credential.raise_for_no_bili_jct()
-        # jsonp
-        if self.params.get("jsonp") == "jsonp":
-            self.params["callback"] = "callback"
-        # 鼠标移动 wbi 风控 (这东西不放在前面工作不了)
-        # (https://github.com/Nemo2011/bilibili-api/issues/595)
+        if params.get("jsonp") == "jsonp":
+            params["callback"] = "callback"
         if self.dm:
-            self.params = _enc_dm(self.params)
-        # 普遍存在的 wbi 鉴权
+            params = _enc_dm(params)
         if self.wbi:
-            self.params = _enc_wbi(
-                self.params, await get_wbi_mixin_key(self.credential)
-            )
-        # 自动添加 csrf
-        if (
-            not self.no_csrf
-            and self.verify
-            and self.method in ["POST", "DELETE", "PATCH"]
-        ) and isinstance(self.data, dict):
-            self.data["csrf"] = self.credential.bili_jct
-            self.data["csrf_token"] = self.credential.bili_jct
-        # 处理 cookies
+            params = _enc_wbi(params, await get_wbi_mixin_key(self.credential))
+        if not self.no_csrf and self.verify and self.method in {"POST", "DELETE", "PATCH", "PUT"}:
+            data["csrf"] = data["csrf_token"] = self.credential.bili_jct
+
         cookies = self.credential.get_cookies()
-        if (cookies["buvid3"] == "" or cookies["buvid4"] == "") and request_settings.get_enable_auto_buvid():
-            buvids = await get_buvid()
-            cookies["buvid3"] = buvids[0]
-            cookies["buvid4"] = buvids[1]
+        if (not cookies["buvid3"] or not cookies["buvid4"]) and request_settings.get_enable_auto_buvid():
+            buvid3, buvid4 = await get_buvid()
+            cookies["buvid3"] = cookies["buvid3"] or buvid3
+            cookies["buvid4"] = cookies["buvid4"] or buvid4
         cookies["opus-goback"] = "1"
-        # bili_ticket
         if request_settings.get_enable_bili_ticket():
             cookies["bili_ticket"], cookies["bili_ticket_expires"] = await get_bili_ticket(self.credential)
-        # APP 鉴权
         if self.sign:
-            if self.method in ["POST", "DELETE", "PATCH"]:
-                self.data = _enc_sign(self.data)
+            if self.method in {"POST", "DELETE", "PATCH", "PUT"}:
+                data = _enc_sign(data)
             else:
-                self.params = _enc_sign(self.params)
-        # 初步 params
+                params = _enc_sign(params)
+
+        headers = self.headers.copy() if self.headers else HEADERS.copy()
+        host = urllib.parse.urlsplit(self.url).hostname or ""
+        if host == "bilibili.com" or host.endswith(".bilibili.com"):
+            names = {key.lower() for key in headers}
+            for key, value in HEADERS.items():
+                if key.lower() not in names:
+                    headers[key] = value
+            if self.method in {"POST", "DELETE", "PATCH", "PUT"} and "origin" not in names:
+                headers["Origin"] = "https://www.bilibili.com"
+        if self.json_body:
+            headers = {key: value for key, value in headers.items() if key.lower() != "content-type"}
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(data)
         config = {
             "method": self.method,
             "url": self.url,
-            "params": self.params,
-            "data": self.data,
+            "params": params,
+            "data": data,
             "files": self.files,
             "cookies": cookies,
-            "headers": HEADERS.copy() if len(self.headers) == 0 else self.headers,
+            "headers": headers,
         }
-        # json_body
-        if self.json_body:
-            config["headers"]["Content-Type"] = "application/json"
-            config["data"] = json.dumps(config["data"])
-
         return config
 
     def _process_response(
         self, resp: BiliAPIResponse, raw: bool = False
     ) -> Union[int, str, dict, None]:
-        # 检查状态码
-        if resp.code != 200:
-            raise NetworkException(resp.code, resp.utf8_text())
-        # 检查响应头 Content-Length
-        content_length = resp.headers.get("content-length")
-        if content_length and int(content_length) == 0:
+        if not resp.raw:
             return None
-        # 提取 json
-        resp_text = resp.utf8_text()
-        if "callback" in self.params:
-            # JSONP 请求
-            resp_data: dict = json.loads(
-                re.match("^.*?({.*}).*$", resp_text, re.S).group(1)
-            )
-        else:
-            # JSON
-            resp_data: dict = json.loads(resp_text)
+        try:
+            text = resp.utf8_text()
+            if self.params.get("callback") or self.params.get("jsonp") == "jsonp":
+                match = re.fullmatch(r"[^({]*\((.*)\)\s*;?\s*", text, re.S)
+                if match:
+                    text = match.group(1)
+            resp_data = json.loads(text)
+        except (ValueError, UnicodeError) as exc:
+            raise ResponseCodeException(-1, "API 响应不是有效的 JSON") from exc
+        if isinstance(resp_data, dict):
+            _raise_risk_response(resp_data)
         if raw:
             return resp_data
+        if not isinstance(resp_data, dict):
+            raise ResponseCodeException(-1, "API 响应不是 JSON 对象")
         # 检查状态
         OK = resp_data.get("OK")
         if not self.ignore_code:
@@ -2328,25 +2366,33 @@ class Api:
             "Api 发起请求",
             self.__dict__,
         )
-        legacy_proxy = None
+        override = None
         if self.credential.proxy:
-            legacy_proxy = request_settings.get_proxy()
-            request_settings.set_proxy(self.credential.proxy)
-        config: dict = await self._prepare_request()
-        client: BiliAPIClient = get_client()
-        resp: BiliAPIResponse = await client.request(**config)
-        ret: Union[int, str, dict, bytes, None]
-        if byte:
-            ret = resp.raw
-        else:
-            ret = self._process_response(resp=resp, raw=raw)
-        request_log.dispatch(
-            "API_RESPONSE",
-            "Api 获得响应",
-            {"result": ret},
-        )
-        if self.credential.proxy:
-            request_settings.set_proxy(legacy_proxy)
+            if not selected_client:
+                get_client()  # Raise the standard error when no transport is available.
+            override = _new_client(selected_client, proxy=self.credential.proxy)
+        token = request_client.set(override) if override is not None else None
+        try:
+            config = await self._prepare_request()
+            response = await get_client().request(**config)
+            _check_http_status(response)
+            if byte:
+                if response.raw.lstrip().startswith(b"{"):
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        pass
+                    else:
+                        if isinstance(payload, dict):
+                            _raise_risk_response(payload)
+                ret = response.raw
+            else:
+                ret = self._process_response(response, raw=raw)
+        finally:
+            if override is not None and token is not None:
+                request_client.reset(token)
+                await override.close()
+        request_log.dispatch("API_RESPONSE", "Api 获得响应", {"result": ret})
         return ret
 
     async def request(
@@ -2362,27 +2408,17 @@ class Api:
         Returns:
             int | str | dict | bytes | None: 接口未返回数据时，返回 None，否则返回该接口提供的 data 或 result 字段的数据。
         """
-        times = request_settings.get_wbi_retry_times()
-        loop = times
-        while loop != 0:
-            if loop != times:
-                request_log.dispatch(
-                    "ANTI_SPIDER",
-                    "反爬虫",
-                    {"msg": f"wbi 第 {times - loop} 次重试"},
-                )
-            loop -= 1
+        times = max(1, request_settings.get_wbi_retry_times())
+        for attempt in range(times):
+            if attempt:
+                request_log.dispatch("ANTI_SPIDER", f"WBI 第 {attempt} 次重试", {})
             try:
                 return await self._request(raw=raw, byte=byte)
-            except ResponseCodeException as e:
-                # -403 时尝试重新获取 wbi_mixin_key 可能过期了
-                if e.code == -403 and self.wbi:
+            except ResponseCodeException as exc:
+                if exc.code != -403 or not self.wbi or self.method != "GET":
+                    raise
+                if attempt + 1 < times:
                     recalculate_wbi()
-                    continue
-                # 不是 -403 错误直接报错
-                raise e
-            except Exception as e:
-                raise e
         raise WbiRetryTimesExceedException()
 
     @property
