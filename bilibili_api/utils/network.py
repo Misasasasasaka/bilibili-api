@@ -477,6 +477,10 @@ def _check_http_status(response: BiliAPIResponse) -> None:
         raise NetworkException(response.code, "HTTP 请求失败")
 
 
+class _ChallengeRequired(ResponseCodeException):
+    """An API response requested interactive verification."""
+
+
 def _raise_risk_response(payload: dict) -> None:
     code = payload.get("code")
     if str(code) in {"-352", "-412", "-509"}:
@@ -484,9 +488,10 @@ def _raise_risk_response(payload: dict) -> None:
     data = payload.get("data")
     for part in (payload, data):
         if isinstance(part, dict) and (
-            part.get("v_voucher") or part.get("geetest") or (part.get("gt") and part.get("challenge"))
+            part.get("v_voucher") or part.get("geetest") or part.get("need_captcha") is True
+            or (part.get("gt") and part.get("challenge"))
         ):
-            raise ResponseCodeException(code or -1, "请求需要验证码", payload)
+            raise _ChallengeRequired(code or -1, "请求需要验证码", payload)
 
 
 def _read_json_object(response: BiliAPIResponse) -> dict:
@@ -2415,7 +2420,7 @@ class Api:
             try:
                 return await self._request(raw=raw, byte=byte)
             except ResponseCodeException as exc:
-                if exc.code != -403 or not self.wbi or self.method != "GET":
+                if isinstance(exc, _ChallengeRequired) or exc.code != -403 or not self.wbi or self.method != "GET":
                     raise
                 if attempt + 1 < times:
                     recalculate_wbi()

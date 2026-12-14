@@ -63,6 +63,7 @@ async def test_signed_write_preserves_original_payload_and_cookies(monkeypatch):
 @pytest.mark.parametrize("payload, code", [
     ({"code": -352}, -352), ({"code": -412}, -412), ({"code": -509}, -509),
     ({"code": 0, "data": {"v_voucher": "fixture"}}, -1),
+    ({"code": -403, "data": {"need_captcha": True}}, -403),
 ])
 async def test_risk_responses_keep_code_and_skip_retries(monkeypatch, payload, code):
     client = SimpleNamespace(request=AsyncMock(return_value=response(payload)))
