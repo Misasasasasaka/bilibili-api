@@ -13,7 +13,7 @@ from .utils.network import Api, Credential
 from .utils.utils import get_api, img_auto_scheme
 from .utils import cache_pool
 from .utils.picture import Picture
-from .exceptions import ArgsException
+from .exceptions import ArgsException, ResponseCodeException
 import html
 
 
@@ -98,24 +98,22 @@ class Opus:
                 "id": self.__id,
                 "features": "onlyfansVote,onlyfansAssetsV2,decorationCard,htmlNewStyle,ugcDelete,editable,opusPrivateVisible",
             }
-            self.__info = (
+            info = (
                 await Api(**api, credential=self.credential)
                 .update_params(**params)
                 .result
             )
-        if self.__info.get("fallback"):
-            raise ArgsException("传入的 opus_id 不正确")
-        cache_pool.dynamic_is_article[self.__id] = (
-            self.__info["item"]["basic"]["comment_type"] == 12
-        )
-        if cache_pool.dynamic_is_article[self.__id]:
-            cache_pool.dynamic2article[self.__id] = int(
-                self.__info["item"]["basic"]["rid_str"]
-            )
-            cache_pool.article2dynamic[cache_pool.dynamic2article[self.__id]] = (
-                self.__id
-            )
-        cache_pool.dynamic_is_opus[self.__id] = True
+            if isinstance(info, dict) and info.get("fallback"):
+                raise ArgsException("传入的 opus_id 不正确")
+            item = info.get("item") if isinstance(info, dict) else None
+            if not isinstance(item, dict):
+                raise ResponseCodeException(-1, "图文详情响应缺少 item")
+            if isinstance(item.get("basic"), dict):
+                cache_pool.remember_dynamic_article(self.__id, item["basic"])
+            else:
+                cache_pool.dynamic_is_article.setdefault(self.__id, False)
+            cache_pool.dynamic_is_opus[self.__id] = True
+            self.__info = info
         return self.__info
 
     async def markdown(self) -> str:
@@ -127,53 +125,43 @@ class Opus:
         """
         await self.get_info()
 
-        title = {"module_title": {"text": ""}}
-        content = {"module_content": {"paragraphs": []}}
-
-        for module in self.__info["item"]["modules"]:
-            if module.get("module_title"):
-                title = module
-            if module.get("module_content"):
-                content = module
-
-        markdown = f'# {title["module_title"]["text"]}\n\n'
-
-        for para in content["module_content"]["paragraphs"]:
+        title, paragraphs = self.__content()
+        markdown = f"# {title}\n\n"
+        for para in paragraphs:
+            if not isinstance(para, dict):
+                continue
             para_raw = ""
-            if para["para_type"] == 1:
-                for node in para["text"]["nodes"]:
-                    if node.get("rich"):
-                        url = node["rich"].get("jump_url")
-                        if url is None:
-                            url = ""
-                        if node["rich"].get("emoji"):
-                            url = node["rich"]["emoji"]["icon_url"]
-                        text = node["rich"]["text"]
+            if para.get("para_type") == 1:
+                for node in (para.get("text") or {}).get("nodes") or []:
+                    if not isinstance(node, dict):
+                        continue
+                    rich = node.get("rich")
+                    word = node.get("word")
+                    if isinstance(rich, dict):
+                        emoji = rich.get("emoji") or {}
+                        url = emoji.get("icon_url") or rich.get("jump_url") or ""
                         if url.startswith("//"):
                             url = "https:" + url
-                        if node["rich"].get("emoji"):
+                        if emoji:
                             raw = f"<img width=50px height=50px src={url}> "
                         else:
-                            raw = f"[{text}]({url})"
-                    elif node.get("word"):
-                        raw = node["word"]["words"]
-                        if node["word"].get("style"):
-                            if node["word"]["style"].get("bold"):
-                                if node["word"]["style"]["bold"]:
-                                    raw = f"**{raw}**"
+                            text = rich.get("text") or ""
+                            raw = f"[{text}]({url})" if url else text
+                    elif isinstance(word, dict):
+                        raw = word.get("words") or ""
+                        if (word.get("style") or {}).get("bold"):
+                            raw = f"**{raw}**"
+                    else:
+                        continue
                     para_raw += raw + " "
-            elif para["para_type"] == 2:
-                for pic in para["pic"]["pics"]:
-                    url = pic["url"]
-                    width = pic["width"]
-                    height = pic["height"]
-                    para_raw += f"![]({url}) \n"
-            elif para["para_type"] == 7:
-                lang = para["code"]["lang"].lstrip("language-")
-                content = para["code"]["content"]
-                content = html.unescape(content)
+            elif para.get("para_type") == 2:
+                para_raw = "".join(f'![]({pic["url"]}) \n' for pic in self.__images(para))
+            elif para.get("para_type") == 7:
+                code = para.get("code") or {}
+                lang = (code.get("lang") or "").removeprefix("language-")
+                content = html.unescape(code.get("content") or "")
                 para_raw = f"``` {lang}\n{content}\n```\n\n"
-            if para["align"] == 1:
+            if para.get("align") == 1:
                 para_raw = f"<center>\n\n{para_raw}\n\n</center>"
             markdown += f"{para_raw}\n\n"
 
@@ -190,19 +178,31 @@ class Opus:
         """
         await self.get_info()
 
-        result = []
-        content = {"module_content": {"paragraphs": []}}
+        _, paragraphs = self.__content()
+        return [pic for para in paragraphs if isinstance(para, dict) for pic in self.__images(para)]
 
-        for module in self.__info["item"]["modules"]:
-            if module.get("module_content"):
-                content = module
+    def __content(self) -> tuple[str, list]:
+        title, paragraphs = "", []
+        modules = self.__info["item"].get("modules") or []
+        if isinstance(modules, dict):
+            modules = [modules]
+        for module in modules:
+            if not isinstance(module, dict):
+                continue
+            if isinstance(module.get("module_title"), dict):
+                title = module["module_title"].get("text") or ""
+            if isinstance(module.get("module_content"), dict):
+                paragraphs = module["module_content"].get("paragraphs") or []
+        return title, paragraphs
 
-        for para in content["module_content"]["paragraphs"]:
-            if para["para_type"] == 2:
-                for pic in para["pic"]["pics"]:
-                    result.append(pic)
-
-        return result
+    @staticmethod
+    def __images(paragraph: dict) -> list[dict]:
+        if paragraph.get("para_type") != 2:
+            return []
+        return [
+            pic for pic in (paragraph.get("pic") or {}).get("pics") or []
+            if isinstance(pic, dict) and pic.get("url")
+        ]
 
     async def get_images(self) -> List["Picture"]:
         """

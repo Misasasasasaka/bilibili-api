@@ -534,7 +534,7 @@ class Article:
                         node.text = e.contents[0]  # type: ignore
 
                 elif e.name == "img":
-                    className = e.attrs.get("class")
+                    className = e.attrs.get("class") or []
 
                     if "latex" in className:
                         # 公式

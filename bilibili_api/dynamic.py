@@ -19,7 +19,7 @@ from .utils import utils
 from .utils.picture import Picture
 from . import user, vote
 from .utils.network import Api, Credential
-from .exceptions import ArgsException
+from .exceptions import ArgsException, ResponseCodeException
 from .article import Article
 from .opus import Opus
 from .utils import cache_pool
@@ -638,7 +638,7 @@ async def send_dynamic(info: BuildDynamic, credential: Credential):
     params = {"csrf": credential.bili_jct}
 
     send_result = (
-        await Api(**api, credential=credential, json_body=True)
+        await Api(**api, credential=credential)
         .update_data(**data)
         .update_params(**params)
         .result
@@ -753,28 +753,25 @@ class Dynamic:
                 "x-bili-device-req-json": '{"platform":"web","device":"pc"}',
                 "x-bili-web-req-json": '{"spm_id":"333.1368"}',
             }
-            self.__detail = (
+            detail = (
                 await Api(**api, credential=self.credential)
                 .update_params(**params)
                 .result
             )
-            cache_pool.dynamic_is_article[self.__dynamic_id] = (
-                self.__detail["item"]["basic"]["comment_type"] == 12
-            )
-            if cache_pool.dynamic_is_article[self.__dynamic_id]:
-                cache_pool.dynamic2article[self.__dynamic_id] = int(
-                    self.__detail["item"]["basic"]["rid_str"]
-                )
-                cache_pool.article2dynamic[
-                    cache_pool.dynamic2article[self.__dynamic_id]
-                ] = self.__dynamic_id
-            module_dynamic = self.__detail["item"]["modules"]["module_dynamic"]
-            if module_dynamic.get("major") is None:
-                cache_pool.dynamic_is_opus[self.__dynamic_id] = False
+            item = detail.get("item") if isinstance(detail, dict) else None
+            if not isinstance(item, dict):
+                raise ResponseCodeException(-1, "动态详情响应缺少 item")
+            if isinstance(item.get("basic"), dict):
+                cache_pool.remember_dynamic_article(self.__dynamic_id, item["basic"])
             else:
-                cache_pool.dynamic_is_opus[self.__dynamic_id] = (
-                    module_dynamic["major"]["type"] == "MAJOR_TYPE_OPUS"
-                )
+                cache_pool.dynamic_is_article.setdefault(self.__dynamic_id, False)
+            modules = item.get("modules") or {}
+            module_dynamic = modules.get("module_dynamic") if isinstance(modules, dict) else None
+            major = module_dynamic.get("major") if isinstance(module_dynamic, dict) else None
+            cache_pool.dynamic_is_opus[self.__dynamic_id] = (
+                isinstance(major, dict) and major.get("type") == "MAJOR_TYPE_OPUS"
+            )
+            self.__detail = detail
         return self.__detail
 
     async def is_article(self) -> bool:
@@ -1240,10 +1237,6 @@ async def get_dynamic_page_info(
         params["type"] = _type.value
     elif host_mid:  # 指定 UP 主动态
         params["host_mid"] = host_mid
-    elif not _type:
-        api["params"].pop("type")
-    elif not host_mid:
-        api["params"].pop("host_mid")
 
     return await Api(**api, credential=credential).update_params(**params).result
 

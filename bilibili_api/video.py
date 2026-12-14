@@ -15,7 +15,7 @@ import logging
 import datetime
 from enum import Enum
 from inspect import iscoroutine, isfunction
-from functools import cmp_to_key
+from fractions import Fraction
 from dataclasses import dataclass
 from typing import Any, List, Union, Optional, Type
 
@@ -2327,9 +2327,7 @@ class VideoDownloadURLDataDetecter:
         Args:
             data (dict): `Video.get_download_url` 返回的结果
         """
-        self.__data = data
-        if self.__data.get("video_info"):  # bangumi
-            self.__data = self.__data["video_info"]
+        self.__data = (data.get("video_info") or data) if isinstance(data, dict) else {}
 
     def check_video_and_audio_stream(self) -> bool:
         """
@@ -2338,9 +2336,7 @@ class VideoDownloadURLDataDetecter:
         Returns:
             bool: 是否为 DASH
         """
-        if "dash" in self.__data.keys():
-            return True
-        return False
+        return isinstance(self.__data.get("dash"), dict)
 
     def check_flv_mp4_stream(self) -> bool:
         """
@@ -2349,9 +2345,7 @@ class VideoDownloadURLDataDetecter:
         Returns:
             bool: 是否为 FLV / MP4 流
         """
-        if "durl" in self.__data.keys():
-            return True
-        return False
+        return bool(self.__data.get("durl"))
 
     def detect_all(self):
         """
@@ -2422,120 +2416,105 @@ class VideoDownloadURLDataDetecter:
 
         **参数仅能在音视频流分离的情况下产生作用，flv / mp4 流下以下参数均没有作用**
         """
-        if "durl" in self.__data.keys():
-            if self.__data["format"].startswith("flv"):
-                # FLV 视频流
-                return [FLVStreamDownloadURL(url=self.__data["durl"][0]["url"])]
-            else:
-                # MP4 视频流
-                return [MP4StreamDownloadURL(url=self.__data["durl"][0]["url"])]
-        else:
-            # 正常情况
-            streams = []
-            videos_data = self.__data["dash"]["video"]
-            audios_data = self.__data["dash"].get("audio")
-            flac_data = self.__data["dash"].get("flac")
-            dolby_data = self.__data["dash"].get("dolby")
-            for video_data in videos_data:
-                video_stream_url = video_data["base_url"]
-                video_stream_quality = VideoQuality(video_data["id"])
-                if video_stream_quality == VideoQuality.HDR and no_hdr:
+        for stream in self.__data.get("durl") or []:
+            if isinstance(stream, dict) and stream.get("url"):
+                media_format = self.__data.get("format") or ""
+                stream_type = FLVStreamDownloadURL if media_format.startswith("flv") else MP4StreamDownloadURL
+                return [stream_type(url=stream["url"])]
+
+        dash = self.__data.get("dash") or {}
+        streams = []
+        for item in dash.get("video") or []:
+            stream = self._video_stream(item, codecs)
+            if stream is None:
+                continue
+            quality = stream.video_quality
+            if quality is VideoQuality.DOLBY:
+                if no_dolby_video:
                     continue
-                if video_stream_quality == VideoQuality.DOLBY and no_dolby_video:
+            elif quality is VideoQuality.HDR:
+                if no_hdr:
                     continue
-                if (
-                    video_stream_quality != VideoQuality.DOLBY
-                    and video_stream_quality != VideoQuality.HDR
-                    and video_stream_quality.value > video_max_quality.value
-                ):
-                    continue
-                if (
-                    video_stream_quality != VideoQuality.DOLBY
-                    and video_stream_quality != VideoQuality.HDR
-                    and video_stream_quality.value < video_min_quality.value
-                ):
-                    continue
-                if (
-                    video_stream_quality != VideoQuality.DOLBY
-                    and video_stream_quality != VideoQuality.HDR
-                    and (not video_stream_quality in video_accepted_qualities)
-                ):
-                    continue
-                video_stream_codecs = VideoCodecs.UNKNOWN
-                for val in codecs:
-                    for key in val.value:
-                        if key in video_data["codecs"]:
-                            video_stream_codecs = val
-                if VideoCodecs.UNKNOWN not in codecs and video_stream_codecs == VideoCodecs.UNKNOWN:
-                    continue
-                video_stream = VideoStreamDownloadURL(
-                    url=video_stream_url,
-                    video_quality=video_stream_quality,
-                    video_codecs=video_stream_codecs,
-                    backup_url=video_data["backup_url"],
-                    bandwidth=video_data["bandwidth"],
-                    codecs=video_data["codecs"],
-                    frame_rate=float(video_data["frame_rate"]),
-                    scale=(video_data["width"], video_data["height"]),
-                    sar=tuple([int(x) for x in video_data["sar"].split(":")] if ":" in video_data["sar"] else (1, 1)),
-                    mime_type=video_data["mime_type"],
-                    segment_base_initialization=video_data["segment_base"]["initialization"],
-                    segment_base_index_range=video_data["segment_base"]["index_range"]
-                )
-                streams.append(video_stream)
-            if audios_data:
-                for audio_data in audios_data:
-                    audio_stream_url = audio_data["base_url"]
-                    audio_stream_quality = AudioQuality(audio_data["id"])
-                    if audio_stream_quality.value > audio_max_quality.value:
-                        continue
-                    if audio_stream_quality.value < audio_min_quality.value:
-                        continue
-                    if not audio_stream_quality in audio_accepted_qualities:
-                        continue
-                    audio_stream = AudioStreamDownloadURL(
-                        url=audio_stream_url,
-                        audio_quality=audio_stream_quality,
-                        backup_url=audio_data["backup_url"],
-                        bandwidth=audio_data["bandwidth"],
-                        codecs=audio_data["codecs"],
-                        mime_type=audio_data["mime_type"],
-                        segment_base_initialization=audio_data["segment_base"]["initialization"],
-                        segment_base_index_range=audio_data["segment_base"]["index_range"]
-                    )
-                    streams.append(audio_stream)
-            if flac_data and (not no_hires):
-                if flac_data["audio"]:
-                    flac_stream_url = flac_data["audio"]["base_url"]
-                    flac_stream_quality = AudioQuality(flac_data["audio"]["id"])
-                    flac_stream = AudioStreamDownloadURL(
-                        url=flac_stream_url,
-                        audio_quality=flac_stream_quality,
-                        backup_url=flac_data["audio"]["backup_url"],
-                        bandwidth=flac_data["audio"]["bandwidth"],
-                        codecs=flac_data["audio"]["codecs"],
-                        mime_type=flac_data["audio"]["mime_type"],
-                        segment_base_initialization=flac_data["audio"]["segment_base"]["initialization"],
-                        segment_base_index_range=flac_data["audio"]["segment_base"]["index_range"]
-                    )
-                    streams.append(flac_stream)
-            if dolby_data and (not no_dolby_audio):
-                if dolby_data["audio"]:
-                    dolby_stream_data = dolby_data["audio"][0]
-                    dolby_stream_url = dolby_stream_data["base_url"]
-                    dolby_stream_quality = AudioQuality(dolby_stream_data["id"])
-                    dolby_stream = AudioStreamDownloadURL(
-                        url=dolby_stream_url,
-                        audio_quality=dolby_stream_quality,
-                        backup_url=dolby_stream_data["backup_url"],
-                        bandwidth=dolby_stream_data["bandwidth"],
-                        codecs=dolby_stream_data["codecs"],
-                        mime_type=dolby_stream_data["mime_type"],
-                        segment_base_initialization=dolby_stream_data["segment_base"]["initialization"],
-                        segment_base_index_range=dolby_stream_data["segment_base"]["index_range"]
-                    )
-                    streams.append(dolby_stream)
-            return streams
+            elif not (video_min_quality.value <= quality.value <= video_max_quality.value
+                      and quality in video_accepted_qualities):
+                continue
+            streams.append(stream)
+
+        for item in dash.get("audio") or []:
+            stream = self._audio_stream(item)
+            if stream is None:
+                continue
+            quality = stream.audio_quality
+            if ((quality is AudioQuality.DOLBY and no_dolby_audio)
+                    or (quality is AudioQuality.HI_RES and no_hires)):
+                continue
+            if audio_min_quality.value <= quality.value <= audio_max_quality.value and quality in audio_accepted_qualities:
+                streams.append(stream)
+
+        if not no_hires:
+            flac = self._audio_stream((dash.get("flac") or {}).get("audio"))
+            if flac is not None:
+                streams.append(flac)
+        if not no_dolby_audio:
+            for item in (dash.get("dolby") or {}).get("audio") or []:
+                dolby = self._audio_stream(item)
+                if dolby is not None:
+                    streams.append(dolby)
+                    break
+        return streams
+
+    @staticmethod
+    def _stream_fields(item):
+        segment = item.get("segment_base") or item.get("SegmentBase") or {}
+        return {
+            "url": item.get("base_url") or item.get("baseUrl"),
+            "backup_url": item.get("backup_url") or item.get("backupUrl") or [],
+            "bandwidth": item.get("bandwidth") or 0,
+            "codecs": item.get("codecs") or "",
+            "mime_type": item.get("mime_type") or item.get("mimeType") or "",
+            "segment_base_initialization": segment.get("initialization") or segment.get("Initialization") or "",
+            "segment_base_index_range": segment.get("index_range") or segment.get("indexRange") or "",
+        }
+
+    @classmethod
+    def _video_stream(cls, item, codecs):
+        if not isinstance(item, dict):
+            return None
+        try:
+            quality = VideoQuality(int(item.get("id")))
+        except (ValueError, TypeError):
+            return None
+        fields = cls._stream_fields(item)
+        if not fields["url"]:
+            return None
+        codec = next((value for value in codecs if any(name in fields["codecs"] for name in value.value)),
+                     VideoCodecs.UNKNOWN)
+        if codec not in codecs:
+            return None
+        try:
+            rate = float(Fraction(str(item.get("frame_rate") or item.get("frameRate") or 0)))
+        except (ValueError, ZeroDivisionError):
+            rate = 0.0
+        sar = str(item.get("sar") or "").split(":")
+        ratio = tuple(map(int, sar)) if len(sar) == 2 and all(part.isdecimal() for part in sar) else (1, 1)
+        return VideoStreamDownloadURL(
+            video_quality=quality, video_codecs=codec, frame_rate=rate,
+            scale=(item.get("width") or 0, item.get("height") or 0), sar=ratio,
+            **fields,
+        )
+
+    @classmethod
+    def _audio_stream(cls, item):
+        if not isinstance(item, dict):
+            return None
+        try:
+            quality = AudioQuality(int(item.get("id")))
+        except (ValueError, TypeError):
+            return None
+        fields = cls._stream_fields(item)
+        if not fields["url"]:
+            return None
+        return AudioStreamDownloadURL(audio_quality=quality, **fields)
 
     def detect_best_streams(
         self,
@@ -2621,43 +2600,16 @@ class VideoDownloadURLDataDetecter:
                 if isinstance(stream, AudioStreamDownloadURL):
                     audio_streams.append(stream)
 
-            def video_stream_cmp(
-                s1: VideoStreamDownloadURL, s2: VideoStreamDownloadURL
-            ):
-                # 杜比/HDR 优先
-                if s1.video_quality == VideoQuality.DOLBY and (not no_dolby_video):
-                    return 1
-                elif s2.video_quality == VideoQuality.DOLBY and (not no_dolby_video):
-                    return -1
-                elif s1.video_quality == VideoQuality.HDR and (not no_hdr):
-                    return 1
-                elif s2.video_quality == VideoQuality.HDR and (not no_hdr):
-                    return -1
-                if s1.video_quality.value != s2.video_quality.value:
-                    return s1.video_quality.value - s2.video_quality.value
-                    # Detect the high quality stream to the end.
-                elif s1.video_codecs.value != s2.video_codecs.value:
-                    return codecs.index(s2.video_codecs) - codecs.index(s1.video_codecs)
-                return -1
+            def video_priority(stream):
+                special = {VideoQuality.DOLBY: 2, VideoQuality.HDR: 1}
+                return (special.get(stream.video_quality, 0), stream.video_quality.value,
+                        -codecs.index(stream.video_codecs))
 
-            def audio_stream_cmp(
-                s1: AudioStreamDownloadURL, s2: AudioStreamDownloadURL
-            ):
-                # 杜比/Hi-Res 优先
-                if s1.audio_quality == AudioQuality.DOLBY and (not no_dolby_audio):
-                    return 1
-                if s2.audio_quality == AudioQuality.DOLBY and (not no_dolby_audio):
-                    return -1
-                if s1.audio_quality == AudioQuality.HI_RES and (not no_hires):
-                    return 1
-                if s2.audio_quality == AudioQuality.HI_RES and (not no_hires):
-                    return -1
-                return s1.audio_quality.value - s2.audio_quality.value
+            def audio_priority(stream):
+                special = {AudioQuality.DOLBY: 2, AudioQuality.HI_RES: 1}
+                return special.get(stream.audio_quality, 0), stream.audio_quality.value
 
-            video_streams.sort(key=cmp_to_key(video_stream_cmp), reverse=True)
-            audio_streams.sort(key=cmp_to_key(audio_stream_cmp), reverse=True)
-            if len(video_streams) == 0:
-                video_streams = [None]
-            if len(audio_streams) == 0:
-                audio_streams = [None]
-            return [video_streams[0], audio_streams[0]]
+            return [
+                max(video_streams, key=video_priority, default=None),
+                max(audio_streams, key=audio_priority, default=None),
+            ]

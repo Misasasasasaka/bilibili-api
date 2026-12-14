@@ -89,27 +89,33 @@
       "verify": true,
       "wbi": true,
       "dm": true,
+      "json_body": true,
+      "params": {
+        "csrf": "str: Cookie 中的 bili_jct"
+      },
       "data": {
-        "content": {
-          "contents": [
-            "#: 动态信息",
-            {"raw_text": "纯文本", "biz_id": "", "type": 1},
-            {"raw_text": "表情包", "biz_id": "", "type": 9},
-            {"raw_text": "@人", "biz_id": "UID", "type": 2},
-            {"raw_text": "投票", "biz_id": "投票 id", "type": 4}
-          ]
-        },
-        "scene": "int: 1 纯文本, 2 带图",
-        "pics": [
-          {
-            "img_src":"str: 图片地址",
-            "img_height":"int: 图片高度",
-            "img_width":"int: 图片宽度",
-            "img_size":"int: 图片大小 (kb)"
+        "dyn_req": {
+          "content": {
+            "contents": [
+              "#: 动态信息",
+              {"raw_text": "纯文本", "biz_id": "", "type": 1},
+              {"raw_text": "表情包", "biz_id": "", "type": 9},
+              {"raw_text": "@人", "biz_id": "UID", "type": 2},
+              {"raw_text": "投票", "biz_id": "投票 id", "type": 4}
+            ]
+          },
+          "scene": "int: 1 纯文本, 2 带图",
+          "pics": [
+            {
+              "img_src":"str: 图片地址",
+              "img_height":"int: 图片高度",
+              "img_width":"int: 图片宽度",
+              "img_size":"int: 图片大小 (kb)"
+            }
+          ],
+          "topic": {
+            "id": "int: 话题 id"
           }
-        ],
-        "topic": {
-          "id": "int: 话题 id"
         }
       }
     },
@@ -225,7 +231,7 @@
       "wbi": true,
       "params": {
         "timezone_offset":"int: 时区偏移量",
-        "dynamic_id": "int: 动态 ID",
+        "id": "int: 动态 ID",
         "features":"str: 默认 itemOpusStyle",
         "x-bili-device-req-json": {
           "platform": "str: sweb",

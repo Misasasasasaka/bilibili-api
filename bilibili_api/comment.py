@@ -393,7 +393,7 @@ async def send_comment(
         "type": type_.value,
         "message": text,
         "plat": 1,
-        "statistics": {"appId": 100, "platform": 5},
+        "statistics": json.dumps({"appId": 100, "platform": 5}, separators=(",", ":")),
         "gaia_source": "main_web",
     }
 
@@ -492,8 +492,7 @@ async def get_comments_lazy(
     Returns:
         dict: 调用 API 返回的结果
     """
-    offset = offset.replace('"', '\\"')
-    offset = '{"offset":"' + offset + '"}'
+    offset = json.dumps({"offset": offset}, ensure_ascii=False, separators=(",", ":"))
     old_to_new = {0: 2, 2: 3}
     api = API["comment"]["reply_by_session_id"]
     params = {
